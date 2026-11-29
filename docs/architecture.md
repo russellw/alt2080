@@ -7,9 +7,9 @@ Status: first draft, for discussion. Every decision here is open to revision; th
 The 2080 is an 8-bit accumulator machine in the tradition of the 6502, with four main changes:
 
 1. Zero page doubles as a register bank. Two-operand instructions work directly on zero page, so `ADC first,second` replaces `LDA first / ADC second / STA first`. There are 16-bit forms of the most common ones too.
-2. X and Y are 16-bit pointer registers, with displacement and post-increment addressing modes and a one-byte block move.
-3. A 19-bit physical address space, reached through four 3-bit segment registers that are prepended to 16-bit addresses with no addition involved.
-4. ADD and SUB that ignore the incoming carry, alongside ADC and SBC, which removes most of the `CLC` and `SEC` instructions from typical code.
+2. X, Y and U are 16-bit pointer registers, with displacement and post-increment addressing modes and a one-byte block move.
+3. A 19-bit physical address space, reached through five 3-bit segment registers that are prepended to 16-bit addresses with no addition involved.
+4. `ADD #n` and `SUB #n`, which ignore the incoming carry, alongside ADC and SBC. They cover the commonest case where 6502 code needs `CLC` or `SEC`.
 
 Everything else (status flags, zero page, page-1 stack, decimal mode, little-endian order, the general feel of the instruction set) follows the 6502 closely, because those choices turned out well.
 
@@ -28,13 +28,13 @@ The 2080 targets roughly 6,500 to 8,000 transistors, which puts it between the 6
 | Addition | Estimated transistors |
 |---|---|
 | 6502-class core (ALU, A, S, PC, P, bus interface, timing) | 3,500 |
-| X and Y widened to 16 bits, plus their bus connections | 400 |
-| 16-bit incrementer/decrementer for X and Y (the PC already has one) | 300 |
-| Four 3-bit segment registers and the 3-bit high-address multiplexer | 300 |
+| X and Y widened to 16 bits, a new 16-bit U, plus their bus connections | 550 |
+| 16-bit incrementer/decrementer for X, Y and U (the PC already has one) | 300 |
+| Five 3-bit segment registers and the 3-bit high-address multiplexer | 350 |
 | Larger decode PLA (about 250 terms instead of about 130) | 1,500 |
 | Temporary latches and sequencing for memory-to-memory and 16-bit operations | 700 |
 | Valid flags in decimal mode, interruptible block move, misc. | 300 |
-| Total | about 7,000 |
+| Total | about 7,200 |
 
 There is no multiply or divide, no barrel shifter, and no microcode ROM: like the 6502, the 2080 uses a decode PLA driving a random-logic sequencer.
 
@@ -49,6 +49,7 @@ The 2080 uses a 40-pin DIP that follows the 6502's pinout. The 6502 left pins 5,
 | A | 8 | Accumulator |
 | X | 16 | Index/pointer register, uses segment XS |
 | Y | 16 | Index/pointer register, uses segment YS |
+| U | 16 | Pointer register, uses segment US |
 | S | 8 | Stack pointer; the stack is always physical $00100–$001FF |
 | PC | 16 | Program counter, uses segment CS |
 | P | 8 | Status flags |
@@ -56,6 +57,7 @@ The 2080 uses a 40-pin DIP that follows the 6502's pinout. The 6502 left pins 5,
 | DS | 3 | Data segment for absolute addresses |
 | XS | 3 | Segment for addresses formed from X |
 | YS | 3 | Segment for addresses formed from Y |
+| US | 3 | Segment for addresses formed from U |
 
 ### Status register
 
@@ -66,6 +68,8 @@ P has the same layout as on the 6502:
 | Flag | N | V | 1 | B | D | I | Z | C |
 
 B exists only in copies of P pushed on the stack, where it distinguishes BRK from a hardware interrupt. C follows the 6502 convention for subtraction: after SUB, SBC or CMP, C=1 means no borrow.
+
+U is a lighter-weight register than X and Y. It has the two addressing modes that matter most for a pointer, `d,U` and `(U)+`, with loads, stores and pointer adjustment, but no `dd,U`, no compare and no read-modify-write modes. The name avoids a clash with the Z flag and follows the 6809's U register.
 
 ## Address space
 
@@ -82,10 +86,11 @@ The CPU chooses the segment for each bus cycle by a simple rule:
 | Absolute address (no index register) | DS |
 | Any address formed from X | XS |
 | Any address formed from Y | YS |
+| Any address formed from U | US |
 
-So zero page and the stack are physical $00000–$001FF regardless of segment settings, which keeps them usable as a register bank at all times. The rule for X and Y applies to every mode that involves them, including `d16,X` and `JMP (d16,X)`.
+So zero page and the stack are physical $00000–$001FF regardless of segment settings, which keeps them usable as a register bank at all times. The rule for the pointer registers applies to every mode that involves them, including `dd,X` and `JMP (dd,X)`.
 
-Programs that do not need more than 64K of data can set DS, XS and YS to the same value at startup and forget about them. Segment registers only come into play when working with far data, and then the association of XS with X and YS with Y means that a source in one segment and a destination in another can be handled by a single loop with no segment switching.
+Programs that do not need more than 64K of data can set DS, XS, YS and US to the same value at startup and forget about them. Segment registers only come into play when working with far data, and then the association of each pointer register with its own segment register means that a loop can read from two segments and write to a third with no segment switching.
 
 ### Reference memory map
 
@@ -101,7 +106,7 @@ A system with less memory can decode fewer address lines, as usual.
 
 ### Far pointers
 
-A far pointer is three bytes in zero page: offset low, offset high, segment. `LDXF zp` loads X and XS from one in a single 2-byte instruction, and `STXF zp` stores them back; likewise for Y. Near pointers are just the first two bytes, loaded with `LDX zp`.
+A far pointer is three bytes in zero page: offset low, offset high, segment. `LDXF zp` loads X and XS from one in a single 2-byte instruction, and `STXF zp` stores them back; likewise for Y and U. Near pointers are just the first two bytes, loaded with `LDX zp`.
 
 ## Interrupts and reset
 
@@ -115,9 +120,9 @@ Vectors are in segment 7:
 
 An interrupt or BRK pushes CS, PC high, PC low and P (four bytes), sets I, clears D, sets CS to 7 and loads PC from the vector. Clearing D fixes the classic 6502 bug where an interrupt handler had to clear decimal mode itself. RTI pops P, PC and CS.
 
-The handler must save any of DS, XS and YS that it changes, using `SEG A,reg` and `PHA`.
+The handler must save any of DS, XS, YS and US that it changes, using `SEG A,reg` and `PHA`.
 
-Reset sets CS to 7, DS, XS and YS to 0, sets I, clears D, and loads PC from the reset vector. A, X, Y and S are undefined.
+Reset sets CS to 7, DS, XS, YS and US to 0, sets I, clears D, and loads PC from the reset vector. A, X, Y, U and S are undefined.
 
 The behavior of reserved opcodes is unspecified. This saves decode logic, as on the 6502, and software must not use them, since later versions may assign them.
 
@@ -133,9 +138,11 @@ The behavior of reserved opcodes is unspecified. This saves decode logic, as on 
 | `(X)+` | 0 | XS:X, then X increments by 1 |
 | `(Y)+` | 0 | YS:Y, then Y increments by 1 |
 | `dd,X` | 2 | XS:(X + dd), dd a 16-bit displacement |
+| `d,U` | 1 | US:(U + d), d unsigned 0–255 |
+| `(U)+` | 0 | US:U, then U increments by 1 |
 | `rel` | 1 | PC + signed offset, for branches |
 
-`d,X` is for structures: X points to a game object or a record, and the displacement selects a field. `(X)+` and `(Y)+` are for strings and copy loops; instructions using them are a single byte. `dd,X` covers the 6502's `abs,X` use, a table at a fixed address indexed by a small number in X. `0,X` is the way to write a plain `(X)`.
+`d,X` is for structures: X points to a game object or a record, and the displacement selects a field. `(X)+`, `(Y)+` and `(U)+` are for strings and copy loops; instructions using them are a single byte. `dd,X` covers the 6502's `abs,X` use, a table at a fixed address indexed by a small number in X. `0,X` is the way to write a plain `(X)`.
 
 Zero page addresses wrap within zero page, so a 16-bit operand at $FF uses bytes $FF and $00.
 
@@ -145,15 +152,17 @@ There is no equivalent of the 6502's `(zp),Y`. Its role is taken by loading the 
 
 ### Accumulator operations
 
-LDA, STA, ADD, ADC, SUB, SBC, AND, ORA, EOR, CMP, each with the eight modes `#n`, `zp`, `abs`, `d,X`, `d,Y`, `(X)+`, `(Y)+`, `dd,X`.
+LDA, STA, ADC, SBC, AND, ORA, EOR and CMP each have the ten modes `#n`, `zp`, `abs`, `d,X`, `d,Y`, `(X)+`, `(Y)+`, `dd,X`, `d,U` and `(U)+`. ADD and SUB have only the `#n` mode.
+
+ADD and SUB are limited to immediate mode because of a count of real 6502 code: the Apple II Monitor, Integer BASIC, Applesoft and DOS 3.3, the C64 BASIC and KERNAL, 1541 DOS, the KIM-1 monitor, and the games Kickman, Wizard of Wor and Prince of Persia. A CLC or SEC that an ADD or SUB would absorb accounts for 0.2–1.0% of code bytes, the most in game code. 57% of those cases add or subtract an immediate operand, so `ADD #n` and `SUB #n` get most of the saving for 2 opcodes where the full set of modes would take 16. Many of the rest add zero-page values, which the 2080 does with the carry-ignoring `ADD zp,zp` or `ADDW` instead.
 
 | Instruction | Operation | Flags |
 |---|---|---|
 | LDA | A := M | N Z |
 | STA | M := A | none |
-| ADD | A := A + M | N V Z C |
+| ADD #n | A := A + n | N V Z C |
 | ADC | A := A + M + C | N V Z C |
-| SUB | A := A − M | N V Z C |
+| SUB #n | A := A − n | N V Z C |
 | SBC | A := A − M − (1 − C) | N V Z C |
 | AND | A := A and M | N Z |
 | ORA | A := A or M | N Z |
@@ -203,7 +212,7 @@ INC, DEC, ASL, LSR, ROL, ROR, CLR, TST, each with the modes `A`, `zp`, `abs`, `d
 
 ### Index register operations
 
-The same set exists for both X and Y:
+The full set exists for both X and Y:
 
 | Instruction | Bytes | Operation | Flags |
 |---|---|---|---|
@@ -225,6 +234,8 @@ The same set exists for both X and Y:
 
 The Y forms are LDY, STY, LDYF, STYF, CPY, ADY, INY, DEY, TAY, TYA and TYX. ADX and ADY leave the flags alone so pointer adjustments can sit inside multi-byte arithmetic without disturbing the carry.
 
+U has a subset: LDU ##, LDU zp, STU zp, LDUF zp, STUF zp, ADU A, ADU #s, INU, DEU, PHU and PLU, with the same encodings of operands and the same effects on flags as their X equivalents. There is no LDU abs, STU abs, CPU or transfer to or from U; moving a value between U and X or Y goes through a zero-page pair.
+
 ### Stack operations
 
 | Instruction | Bytes | Operation |
@@ -240,16 +251,16 @@ TSX gives a real pointer into the stack, so with XS = 0, `d,X` reaches stack-fra
 
 ### Segment register operations
 
-`SEG` is a single opcode followed by a postbyte `ffrr0vvv`:
+`SEG` is a single opcode followed by a postbyte `ffrrrvvv`:
 
 | ff | Assembler | Operation |
 |---|---|---|
 | 00 | `SEG reg,#v` | reg := v |
 | 01 | `SEG reg,A` | reg := A and 7 |
 | 10 | `SEG A,reg` | A := reg (zero-extended); flags unchanged |
-| 11 | `SEG reg,src` | reg := src, where src is selected by the low two bits of vvv |
+| 11 | `SEG reg,src` | reg := src, where vvv selects src with the same coding as rrr |
 
-rr selects DS (00), XS (01), YS (10) or CS (11). CS can be read but not written by SEG; it changes only through far jumps, far calls, far returns and interrupts. The commonest use of the last form is `SEG XS,CS`, which points X at a table in the ROM the code is running from.
+rrr selects DS (000), XS (001), YS (010), US (011) or CS (100); 101–111 are reserved. CS can be read but not written by SEG; it changes only through far jumps, far calls, far returns and interrupts. The commonest use of the last form is `SEG XS,CS`, which points X at a table in the ROM the code is running from.
 
 ### Branches
 
@@ -307,7 +318,7 @@ CLC, SEC, CLI, SEI, CLV, CLD, SED, NOP: 1 byte each, as on the 6502.
 
 ### Decimal mode
 
-When D is set, ADD, ADC, SUB and SBC operate in BCD, in every form: accumulator, zero-page memory-to-memory, and the 16-bit forms, which then handle four BCD digits at a time. N and Z are valid in decimal mode (unlike the NMOS 6502); V is undefined. CMP, CMPW, INC, DEC, INCW, DECW and the index register operations are always binary.
+When D is set, ADD, ADC, SUB and SBC operate in BCD, in every form, including `ADDW zp,A`: accumulator, zero-page memory-to-memory, and the 16-bit forms, which then handle four BCD digits at a time. N and Z are valid in decimal mode (unlike the NMOS 6502); V is undefined. CMP, CMPW, INC, DEC, INCW, DECW and the index register operations are always binary.
 
 A mode was chosen over a Z80-style DAA instruction because DAA only works on A. With a mode, `ADDW score,points` works directly on a BCD score in zero page, where a DAA design would need the value to pass through A one byte at a time.
 
@@ -315,15 +326,15 @@ A mode was chosen over a Z80-style DAA instruction because DAA only works on A. 
 
 The low nibble selects the column, the high nibble the row. Dashes are reserved opcodes.
 
-The accumulator operations form a regular block with opcode = op × 8 + mode, where the mode order is `#n`, `zp`, `abs`, `d,X`, `d,Y`, `(X)+`, `(Y)+`, `dd,X`. The read-modify-write block has the same kind of structure, with the mode order `A`, `zp`, `abs`, `d,X`. That regularity keeps the decode PLA small.
+The accumulator operations form a regular block. Rows 0–3 have opcode = op × 8 + mode, where the op order is LDA, STA, ADC, SBC, AND, ORA, EOR, CMP and the mode order is `#n`, `zp`, `abs`, `d,X`, `d,Y`, `(X)+`, `(Y)+`, `dd,X`. Row 4 adds the U modes, with opcode = $40 + op for `d,U` and $48 + op for `(U)+`. The read-modify-write block has the same kind of structure, with the mode order `A`, `zp`, `abs`, `d,X`. That regularity keeps the decode PLA small.
 
 | | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | A | B | C | D | E | F |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 0 | LDA # | LDA zp | LDA abs | LDA d,X | LDA d,Y | LDA (X)+ | LDA (Y)+ | LDA dd,X | BIT # | STA zp | STA abs | STA d,X | STA d,Y | STA (X)+ | STA (Y)+ | STA dd,X |
-| 1 | ADD # | ADD zp | ADD abs | ADD d,X | ADD d,Y | ADD (X)+ | ADD (Y)+ | ADD dd,X | ADC # | ADC zp | ADC abs | ADC d,X | ADC d,Y | ADC (X)+ | ADC (Y)+ | ADC dd,X |
-| 2 | SUB # | SUB zp | SUB abs | SUB d,X | SUB d,Y | SUB (X)+ | SUB (Y)+ | SUB dd,X | SBC # | SBC zp | SBC abs | SBC d,X | SBC d,Y | SBC (X)+ | SBC (Y)+ | SBC dd,X |
-| 3 | AND # | AND zp | AND abs | AND d,X | AND d,Y | AND (X)+ | AND (Y)+ | AND dd,X | ORA # | ORA zp | ORA abs | ORA d,X | ORA d,Y | ORA (X)+ | ORA (Y)+ | ORA dd,X |
-| 4 | EOR # | EOR zp | EOR abs | EOR d,X | EOR d,Y | EOR (X)+ | EOR (Y)+ | EOR dd,X | CMP # | CMP zp | CMP abs | CMP d,X | CMP d,Y | CMP (X)+ | CMP (Y)+ | CMP dd,X |
+| 1 | ADC # | ADC zp | ADC abs | ADC d,X | ADC d,Y | ADC (X)+ | ADC (Y)+ | ADC dd,X | SBC # | SBC zp | SBC abs | SBC d,X | SBC d,Y | SBC (X)+ | SBC (Y)+ | SBC dd,X |
+| 2 | AND # | AND zp | AND abs | AND d,X | AND d,Y | AND (X)+ | AND (Y)+ | AND dd,X | ORA # | ORA zp | ORA abs | ORA d,X | ORA d,Y | ORA (X)+ | ORA (Y)+ | ORA dd,X |
+| 3 | EOR # | EOR zp | EOR abs | EOR d,X | EOR d,Y | EOR (X)+ | EOR (Y)+ | EOR dd,X | CMP # | CMP zp | CMP abs | CMP d,X | CMP d,Y | CMP (X)+ | CMP (Y)+ | CMP dd,X |
+| 4 | LDA d,U | STA d,U | ADC d,U | SBC d,U | AND d,U | ORA d,U | EOR d,U | CMP d,U | LDA (U)+ | STA (U)+ | ADC (U)+ | SBC (U)+ | AND (U)+ | ORA (U)+ | EOR (U)+ | CMP (U)+ |
 | 5 | MOV zp,zp | ADD zp,zp | ADC zp,zp | SUB zp,zp | SBC zp,zp | AND zp,zp | ORA zp,zp | EOR zp,zp | CMP zp,zp | BIT zp,zp | MOVW zp,zp | ADDW zp,zp | SUBW zp,zp | CMPW zp,zp | ADDW zp,A | INCW zp |
 | 6 | MOV zp,# | ADD zp,# | ADC zp,# | SUB zp,# | SBC zp,# | AND zp,# | ORA zp,# | EOR zp,# | CMP zp,# | BIT zp,# | MOVW zp,## | ADDW zp,## | SUBW zp,## | CMPW zp,## | DECW zp | DBNZ zp,rel |
 | 7 | INC A | DEC A | ASL A | LSR A | ROL A | ROR A | CLR A | TST A | INC zp | DEC zp | ASL zp | LSR zp | ROL zp | ROR zp | CLR zp | TST zp |
@@ -331,12 +342,12 @@ The accumulator operations form a regular block with opcode = op × 8 + mode, wh
 | 9 | LDX ## | LDX zp | LDX abs | STX zp | STX abs | LDXF zp | STXF zp | CPX ## | CPX zp | ADX A | ADX #s | INX | DEX | TAX | TXA | TXY |
 | A | LDY ## | LDY zp | LDY abs | STY zp | STY abs | LDYF zp | STYF zp | CPY ## | CPY zp | ADY A | ADY #s | INY | DEY | TAY | TYA | TYX |
 | B | PHA | PLA | PHP | PLP | PHX | PLX | PHY | PLY | PHW zp | PLW zp | TSX | TXS | SEG | MOVB | NOP | BRK |
-| C | CLC | SEC | CLI | SEI | CLV | CLD | SED | BIT zp | BIT abs | – | – | – | – | – | – | – |
+| C | CLC | SEC | CLI | SEI | CLV | CLD | SED | BIT zp | BIT abs | ADD # | SUB # | DEU | PHU | PLU | – | – |
 | D | BRA | – | BPL | BMI | BVC | BVS | BCC | BCS | BNE | BEQ | BGE | BLT | BHI | BLS | DBNZ X | DBNZ Y |
-| E | JMP abs | JMP (abs) | JMP (dd,X) | JSR abs | JSR (dd,X) | RTS | RTSF | RTI | – | – | – | – | – | – | – | – |
+| E | JMP abs | JMP (abs) | JMP (dd,X) | JSR abs | JSR (dd,X) | RTS | RTSF | RTI | LDU ## | LDU zp | STU zp | LDUF zp | STUF zp | ADU A | ADU #s | INU |
 | F | JMPF 0: | JMPF 1: | JMPF 2: | JMPF 3: | JMPF 4: | JMPF 5: | JMPF 6: | JMPF 7: | JSRF 0: | JSRF 1: | JSRF 2: | JSRF 3: | JSRF 4: | JSRF 5: | JSRF 6: | JSRF 7: |
 
-240 opcodes are assigned and 16 are reserved ($C9–$CF, $D1, $E8–$EF).
+253 opcodes are assigned and 3 are reserved ($CE, $CF, $D1).
 
 ## Timing
 
@@ -415,13 +426,37 @@ X points to the object; XPOS and DX are field offsets.
     ADC dx,X
     STA xpos,X
 
-; 2080: 6 bytes, 13 cycles
+; 2080: 7 bytes, 15 cycles
     LDA DX,X
-    ADD XPOS,X
+    CLC
+    ADC XPOS,X
     STA XPOS,X
 ```
 
-Moving on to the next object is `ADX #SIZE`, 2 bytes.
+Moving on to the next object is `ADX #SIZE`, 2 bytes. This is the case that memory-to-memory forms with `d,X` operands would improve (open question 2).
+
+### Drawing a masked sprite
+
+Each screen byte becomes (screen AND mask) OR image, which needs three pointers. Here X points to the image, U to the mask and Y to the screen, and `cnt` is the number of bytes.
+
+```
+; 6502, counting Y down through all three buffers: 11 bytes, 26 cycles per byte
+loop:
+    LDA (scr),Y
+    AND (mask),Y
+    ORA (img),Y
+    STA (scr),Y
+    DEY
+    BNE loop
+
+; 2080: 8 bytes, 16 cycles per byte, and each buffer may be in its own segment
+loop:
+    LDA 0,Y
+    AND (U)+
+    ORA (X)+
+    STA (Y)+
+    DBNZ cnt,loop
+```
 
 ### Copying a block of up to 256 bytes
 
@@ -467,9 +502,8 @@ The 6502 version of this, Microsoft Basic's CHRGET, is a self-modifying routine 
 
 ## Open questions
 
-1. Third index register. The draft has two, X and Y, which cover the source-and-destination case that dominates copying and blitting. A third (with its own segment register) would help things like a Basic interpreter juggling a text pointer, a variable pointer and a stack pointer, or a sprite routine reading image and mask while writing the screen. Its cost is mostly opcode space: giving it `d,Z` and `(Z)+` in the accumulator block alone takes 20 opcodes, more than the 16 that are left. It could be added with fewer modes, for example only `(Z)+`.
+1. The U subset. U has `d,U` and `(U)+` for the accumulator operations, plus 11 opcodes of its own. Candidates for more, if opcode space is found, are `DBNZ U,rel`, CPU, and transfers between U and X or Y.
 2. Memory-to-memory forms with `d,X` operands. `ADD XPOS,X, DX,X` would make game object updates as dense as zero-page arithmetic. It would need either a second block of opcodes or a postbyte that selects the operand modes.
 3. Segment for `dd,X`. The draft uses XS, so that one rule covers every use of X. The alternative is DS, on the grounds that in `table,X` the 16-bit displacement is really an absolute address and X is an index. That would make array lookups in the main data segment work without setting XS, at the cost of a less uniform rule.
-4. The 16 reserved opcodes. Candidates include Rockwell-style BBS/BBR bit-test-and-branch, a few one-byte calls through a vector table (like the 8080's RST) for very common ROM routines, `BSR rel`, a `d,Y` or `dd,Y` form for read-modify-write, and a third index register.
-5. Whether ADD and SUB earn their 16 opcodes in the accumulator block, compared with keeping the 6502's CLC and SEC. Counting CLC and SEC in real 6502 code (for example the Apple II ROMs and VisiCalc) would settle this.
-6. Exact cycle sequences, especially for the 16-bit memory-to-memory forms, which drive the size of the temporary latches and the sequencer.
+4. The opcode map is now almost full, with 3 reserved opcodes. Anything more, such as memory-to-memory `d,X` forms, Rockwell-style BBS/BBR, RST-style one-byte calls or `BSR rel`, would need a prefix byte or something taken out.
+5. Exact cycle sequences, especially for the 16-bit memory-to-memory forms, which drive the size of the temporary latches and the sequencer.
