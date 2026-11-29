@@ -119,7 +119,7 @@ The handler must save any of DS, XS and YS that it changes, using `SEG A,reg` an
 
 Reset sets CS to 7, DS, XS and YS to 0, sets I, clears D, and loads PC from the reset vector. A, X, Y and S are undefined.
 
-Reserved opcodes execute as a one-byte BRK in this draft, so that a stray jump into garbage traps instead of doing something unpredictable. Software can tell the two apart by examining the byte at the pushed return address minus one.
+The behavior of reserved opcodes is unspecified. This saves decode logic, as on the 6502, and software must not use them, since later versions may assign them.
 
 ## Addressing modes
 
@@ -473,4 +473,3 @@ The 6502 version of this, Microsoft Basic's CHRGET, is a self-modifying routine 
 4. The 16 reserved opcodes. Candidates include Rockwell-style BBS/BBR bit-test-and-branch, a few one-byte calls through a vector table (like the 8080's RST) for very common ROM routines, `BSR rel`, a `d,Y` or `dd,Y` form for read-modify-write, and a third index register.
 5. Whether ADD and SUB earn their 16 opcodes in the accumulator block, compared with keeping the 6502's CLC and SEC. Counting CLC and SEC in real 6502 code (for example the Apple II ROMs and VisiCalc) would settle this.
 6. Exact cycle sequences, especially for the 16-bit memory-to-memory forms, which drive the size of the temporary latches and the sequencer.
-7. Whether reserved opcodes should trap or be left as unspecified behavior to save decode logic.
